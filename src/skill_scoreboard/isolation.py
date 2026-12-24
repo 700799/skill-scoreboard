@@ -291,3 +291,97 @@ def isolated_agent(
             ],
             _agent_env() | {"HOME": str(home), "TMPDIR": "/tmp"},
         )  # fmt: skip
+
+
+# --------------------------------------------------------- the container as a boundary
+
+#: Linux capabilities that let a process leave a container, by number. A default
+#: Docker container holds none of these; their presence means it is closer to
+#: ``--privileged`` than to a sandbox.
+_ESCAPE_CAPS = {
+    2: "CAP_DAC_READ_SEARCH",
+    16: "CAP_SYS_MODULE",
+    17: "CAP_SYS_RAWIO",
+    19: "CAP_SYS_PTRACE",
+    21: "CAP_SYS_ADMIN",
+}
+#: Daemon sockets that hand host-level control to whoever can reach them.
+_DAEMON_SOCKETS = (
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/containerd/containerd.sock",
+    "/var/run/crio/crio.sock",
+)
+
+
+def container_kind(root: Path = Path("/")) -> str | None:
+    """A recognised runtime name (``docker``, ``podman``, ...) or None.
+
+    None is not "bare host": an unrecognised runtime (this container is one) is
+    simply unnamed. The exposure check does not depend on the name.
+    """
+    if (root / ".dockerenv").exists():
+        return "docker"
+    if (root / "run/.containerenv").exists():
+        return "podman"
+    try:
+        cgroup = (root / "proc/1/cgroup").read_text()
+    except OSError:
+        return None
+    known = ("docker", "kubepods", "containerd", "libpod", "lxc")
+    return next((m for m in known if m in cgroup), None)
+
+
+def _escape_caps(status: Path) -> set[int]:
+    with suppress(OSError, ValueError):
+        for line in status.read_text().splitlines():
+            if line.startswith("CapEff:"):
+                mask = int(line.split()[1], 16)
+                return {bit for bit in _ESCAPE_CAPS if mask & (1 << bit)}
+    return set()
+
+
+def _writable_release_agent(mounts: Path) -> bool:
+    """A writable cgroup-v1 ``release_agent`` is the classic container escape."""
+    with suppress(OSError):
+        for entry in mounts.read_text().splitlines():
+            fields = entry.split()
+            if len(fields) >= 4 and fields[2] == "cgroup" and "rw" in fields[3].split(","):
+                agent = Path(fields[1]) / "release_agent"
+                if agent.exists() and os.access(agent, os.W_OK):
+                    return True
+    return False
+
+
+def container_exposure(
+    *,
+    root: Path = Path("/"),
+    status: Path = Path("/proc/self/status"),
+    mounts: Path = Path("/proc/mounts"),
+) -> list[str]:
+    """Ways the surrounding container, if it is the only boundary, could be left.
+
+    Each finding is a setting that makes the container unsafe to rely on for
+    untrusted code. An empty list means none of these were found: a reasonable
+    boundary, though never a guarantee against kernel bugs. The inspection only
+    reads; it never attempts an escape.
+    """
+    findings: list[str] = []
+    for sock in _DAEMON_SOCKETS:
+        path = root / sock.lstrip("/")
+        with suppress(OSError):
+            if path.is_socket():
+                findings.append(
+                    f"{sock} is mounted: anything here can start a container as root on the host"
+                )
+    if caps := _escape_caps(status):
+        names = ", ".join(sorted(_ESCAPE_CAPS[bit] for bit in caps))
+        findings.append(f"holds escape-enabling capabilities ({names}): close to --privileged")
+    if _writable_release_agent(mounts):
+        findings.append("a cgroup-v1 release_agent is writable: a known container-escape path")
+    devices = [d for d in ("sda", "nvme0n1", "mem") if (root / "dev" / d).exists()]
+    if devices:
+        joined = ", ".join(devices)
+        findings.append(f"host devices present in /dev ({joined}): likely --privileged")
+    return findings

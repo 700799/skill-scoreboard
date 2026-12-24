@@ -10,7 +10,14 @@ from typing import Any, TextIO
 
 from skill_scoreboard import __version__, config
 from skill_scoreboard.ab import DEFAULT_TRIALS, run_ab, utc_now
-from skill_scoreboard.isolation import ISOLATION_MODES, IsolationMode, should_isolate
+from skill_scoreboard.isolation import (
+    ISOLATION_MODES,
+    IsolationMode,
+    bwrap_path,
+    container_exposure,
+    container_kind,
+    should_isolate,
+)
 from skill_scoreboard.llm import JsonCaller, default_caller
 from skill_scoreboard.models.portfolio import (
     AuditReport,
@@ -71,7 +78,14 @@ def _preflight(loaded: LoadedTask, args: argparse.Namespace) -> None:
     if runs_tests and not isolated:
         _say(
             f"warning: {loaded.spec.id}: tests written by the agent will run as you, without "
-            "isolation. Install bubblewrap (Linux) or run in a container to contain them.",
+            "isolation. Install bubblewrap (Linux) or run in a locked-down container.",
+            file=sys.stderr,
+        )
+    if not isolated and (exposure := container_exposure()):
+        _say(
+            "warning: nothing isolates untrusted code here but the surrounding container, and it "
+            "is not a strong boundary: " + "; ".join(exposure) + ". Lock it down or install "
+            "bubblewrap; run 'skill-scoreboard doctor' for detail.",
             file=sys.stderr,
         )
 
@@ -439,6 +453,48 @@ def cmd_rank(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- parser
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Report what, if anything, will contain untrusted code here.
+
+    Exit status is 0 when something will (bubblewrap, or a container with no
+    escape exposure) and non-zero when nothing reliable will, so CI can gate on
+    it: ``skill-scoreboard doctor --isolation off``.
+    """
+    mode: IsolationMode = args.isolation
+    bwrap = bwrap_path() is not None
+    kind = container_kind()
+    exposure = container_exposure()
+    _say(f"isolation mode: {mode}")
+    _say(f"bubblewrap:     {'available' if bwrap else 'NOT available'}")
+    _say(f"container:      {kind or 'none recognised (bare host, or an unknown runtime)'}")
+    if exposure:
+        _say("boundary:       WEAK")
+        for finding in exposure:
+            _say(f"  - {finding}")
+    else:
+        _say("boundary:       no container-escape exposure detected")
+
+    if mode == "strict" and not bwrap:
+        _say("\nverdict: --isolation strict will FAIL here; bubblewrap is required but missing.")
+        return EXIT_FAILED
+    if bwrap and mode != "off":
+        _say("\nverdict: bubblewrap will isolate untrusted code. Good.")
+        return EXIT_OK
+    if exposure:
+        _say(
+            "\nverdict: the container is the only boundary and it is not a strong one (above). "
+            "Drop --privileged and CAP_SYS_ADMIN, do not mount the Docker socket, or install "
+            "bubblewrap."
+        )
+        return EXIT_FAILED
+    tail = "" if kind else " If this is not a container, untrusted code runs on the bare host."
+    _say(
+        "\nverdict: relying on the surrounding container as the boundary; no escape exposure "
+        f"found. Not a sandbox against kernel bugs.{tail}"
+    )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skill-scoreboard",
@@ -530,6 +586,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rank.add_argument("--md")
     p_rank.add_argument("--json")
     p_rank.set_defaults(func=cmd_rank)
+
+    p_doctor = sub.add_parser("doctor", help="report whether untrusted code will be contained")
+    p_doctor.set_defaults(func=cmd_doctor)
     return parser
 
 

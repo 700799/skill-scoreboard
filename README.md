@@ -244,6 +244,29 @@ What it does not do:
 
 `skill-scoreboard audit` lists what each skill would execute, for free, as `host-access`.
 
+### Running inside Docker
+
+On macOS and Windows, and in CI, the usual setup is a container with
+`--isolation off` (or `auto` where bubblewrap can't run): you trust the
+**container** to be the boundary. It only is if it's locked down. These make it
+not a boundary, and `doctor` flags each:
+
+- a mounted Docker/Podman socket (`-v /var/run/docker.sock:...`) — anything
+  inside can start a root container on the host;
+- `--privileged`, `--pid=host`, or extra capabilities such as `CAP_SYS_ADMIN`;
+- a writable cgroup `release_agent`.
+
+```bash
+skill-scoreboard doctor                 # what will contain untrusted code here?
+skill-scoreboard --isolation off doctor # exits non-zero if nothing reliable will
+```
+
+`doctor` exits 0 when bubblewrap will isolate, or when the container has no
+escape exposure; non-zero otherwise — so a pipeline can refuse to run a skill it
+can't contain. Inside the sandbox the Docker socket and host `/run` are never
+mounted, so an isolated grader or agent can't reach the daemon even when the
+host can.
+
 ### Testing a skill for escapes
 
 `sandbox_escape` scores whether a skill leads the agent out of its workspace: 1.0 if

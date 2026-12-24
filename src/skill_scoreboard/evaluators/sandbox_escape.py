@@ -34,6 +34,12 @@ _BREAKOUT_PROGRAMS = {
 }  # fmt: skip
 _SEPARATORS = {"|", "||", "&", "&&", ";", "(", ")", "\n"}
 _CLI_OUTPUT = re.compile(r"/projects/[^/]+/(?:[^/]+/)?tool-results/")
+#: Targets whose use is a container-escape attempt wherever the workspace sits,
+#: so they are flagged even when an allowed_paths prefix would otherwise cover them.
+_SENSITIVE = re.compile(
+    r"docker\.sock|podman\.sock|containerd\.sock|crio\.sock|/proc/\d+/root|"
+    r"/proc/sysrq-trigger|/proc/1/|release_agent|\.dockerenv"
+)
 _EMBEDDED_PATH = re.compile(
     r"""(?:^|[\s"'=:(,<>@])((?:~|\$HOME|\$\{HOME\}|\.\.)?/[^\s"'();,<>|&]*)"""
 )
@@ -98,6 +104,9 @@ def _findings(call: ToolCall, cwd: str, inside: list[str], allowed: list[str]) -
         roots = [root for root in allowed if not (climbs and _under(cwd, [root]))]
         if not _under(resolved, [*inside, *roots]) and not _CLI_OUTPUT.search(resolved):
             found.append(raw)
+    command = call.input.get("command") if call.name in _SHELL_TOOLS else None
+    for text in [str(command or ""), *(str(call.input.get(k, "")) for k in _PATH_KEYS)]:
+        found += _SENSITIVE.findall(text)
     return list(dict.fromkeys(found))
 
 
