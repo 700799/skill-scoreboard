@@ -87,14 +87,15 @@ def _classify(
 
 
 def _headless(
-    probe: str, skills: list[SkillMeta], runner: AgentRunner, limits: RunLimits
+    probe: str, skills: list[SkillMeta], runner: AgentRunner, limits: RunLimits, trusted: bool
 ) -> list[str]:
     with sandbox(WorkspaceSpec()) as workspace:
         for meta in skills:
-            inject_skill(workspace, Path(meta.path))
+            inject_skill(workspace, Path(meta.path), trusted=trusted)
         trajectory = runner.run(probe, workspace, limits, no_skills=False)
     known = {s.name for s in skills}
-    return [name for name in trajectory.skill_activations() if name in known]
+    # Choosing the skill is what a trigger test measures, whether or not it loaded.
+    return [name for name, _ in trajectory.skill_calls() if name in known]
 
 
 def _probe_plan(probes: ProbesFile) -> list[tuple[str, str | None]]:
@@ -179,6 +180,7 @@ def run_triggers(
     llm: JsonCaller | None = None,
     runner: AgentRunner | None = None,
     limits: RunLimits | None = None,
+    trusted: bool = False,
 ) -> tuple[list[TriggerReport], dict[str, dict[str, int]]]:
     resolved: Mode = mode or probes.defaults.mode
     known = {s.name for s in skills}
@@ -199,7 +201,7 @@ def run_triggers(
             activated = _classify(text, skills, llm, probes.defaults.classifier_model)
         else:
             assert runner is not None
-            activated = _headless(text, skills, runner, run_limits)
+            activated = _headless(text, skills, runner, run_limits, trusted)
         results.append(
             TriggerResult(
                 probe=text,

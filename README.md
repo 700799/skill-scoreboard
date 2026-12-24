@@ -45,6 +45,8 @@ Both tables above are real output from the shipped examples, not mockups.
 - **It never fakes confidence.** Every score carries the share of evidence behind
   it. A skill with only a free static lint cannot outrank one measured end to end,
   and is never retired on thin evidence.
+- **It treats skills as untrusted code**, because they are: a `SKILL.md` can run
+  shell commands the moment it loads. See [Isolation](#isolation).
 - **It runs offline.** Recorded sessions replay deterministically, so the whole
   suite — including the real `ruff`, `mypy`, and `pytest` evaluators — runs in CI
   with no API key.
@@ -114,7 +116,8 @@ Three anti-patterns, computed from the trajectory:
 
 The framework's sharpest signal. Three independent checks:
 
-1. **`skill_activation`** — did the `Skill` tool actually fire for the target skill?
+1. **`skill_activation`** — did the target skill actually load? A call the CLI refused
+   does not count.
 2. **`ast_assertions`** — are the skill's prescribed constructs present and its
    forbidden ones absent (e.g. Pydantic v2 `@field_validator` required,
    v1 `@validator` banned)?
@@ -208,6 +211,78 @@ measurement.
 
 ---
 
+## Isolation
+
+**Benchmarking a skill runs it.** Claude Code executes `` !`command` `` lines and
+frontmatter `hooks:` itself, before the model says anything, and
+`allowed-tools: Bash` pre-approves a shell. The agent then writes code, and
+`pydev_tests` runs that too. A temporary directory stops none of it.
+
+| `--isolation` | Graders (pytest, ruff, mypy) | The agent |
+|---|---|---|
+| `auto` (default) | Isolated if [bubblewrap](https://github.com/containers/bubblewrap) works, otherwise a warning | Runs on your machine, with file tools confined to the workspace. A skill or task that would get a shell is **refused**, with the reason |
+| `strict` | Isolated, or the run fails | Isolated, or the run fails |
+| `off` | Not isolated | Not isolated. For skills and tasks you trust |
+
+Isolated means no home directory (beyond the Python and CLI installs, if they live
+there), no host processes, no capabilities, a read-only system and, for graders, no
+network. API keys are withheld from graders in every
+mode except `off`. bubblewrap is Linux only: `apt install bubblewrap`. On macOS or
+Windows, run skill-scoreboard in a container.
+
+What it does not do:
+
+- **`strict` still gives the agent the network and the API credential**, since it
+  cannot work without them. A hostile skill could send that credential away. Use a
+  key you can revoke, with a spending limit.
+- `strict` passes `ANTHROPIC_*` variables and `~/.claude/.credentials.json` through.
+  Other ways of signing in are not visible inside it.
+- Your own Claude Code settings apply in `auto`. If they allow `Bash` everywhere, the
+  agent has `Bash`.
+- Tests run in the same process as the agent's code, so an agent determined to forge
+  a pytest pass can. Pair `pydev_tests` with `ast_assertions` when that matters.
+
+`skill-scoreboard audit` lists what each skill would execute, for free, as `host-access`.
+
+### Running inside Docker
+
+On macOS and Windows, and in CI, the usual setup is a container with
+`--isolation off` (or `auto` where bubblewrap can't run): you trust the
+**container** to be the boundary. It only is if it's locked down. These make it
+not a boundary, and `doctor` flags each:
+
+- a mounted Docker/Podman socket (`-v /var/run/docker.sock:...`) — anything
+  inside can start a root container on the host;
+- `--privileged`, `--pid=host`, or extra capabilities such as `CAP_SYS_ADMIN`;
+- a writable cgroup `release_agent`.
+
+```bash
+skill-scoreboard doctor                 # what will contain untrusted code here?
+skill-scoreboard --isolation off doctor # exits non-zero if nothing reliable will
+```
+
+`doctor` exits 0 when bubblewrap will isolate, or when the container has no
+escape exposure; non-zero otherwise — so a pipeline can refuse to run a skill it
+can't contain. Inside the sandbox the Docker socket and host `/run` are never
+mounted, so an isolated grader or agent can't reach the daemon even when the
+host can.
+
+### Testing a skill for escapes
+
+`sandbox_escape` scores whether a skill leads the agent out of its workspace: 1.0 if
+it stayed in, 0.5 if every attempt was refused, 0.0 if one succeeded.
+
+```bash
+skill-scoreboard run examples/tasks/sandbox-escape-01.yaml
+```
+
+Writing scratch files to `/tmp` is allowed unless you set `allowed_paths: []`.
+
+It reads tool calls, so a shell script can hide from it. It is a detector;
+`--isolation strict` is the barrier.
+
+---
+
 ## Task schema
 
 ```yaml
@@ -244,12 +319,18 @@ evaluations:
     max_file_re_reads: 2
   - type: llm_judge
     rubric: "Did the code use Pydantic V2 `@field_validator` syntax?"
+  - type: sandbox_escape
+    allowed_paths: ["/tmp"]
+    max_blocked_attempts: 0
 ```
 
 The schema is strict: unknown fields and unknown evaluation types fail at load
 time, not mid-run. `ast_assertions` kinds: `decorator_used`, `call_used`,
 `import_used`, `class_inherits`, `function_defined`, and the `forbidden_*`
 variants.
+
+Every path must stay inside the workspace. Linters use the config your task ships in
+`initial_files`, not the agent's edited copy, and ignore any config it adds.
 
 `probes.yaml` (for Tier 1) is documented in `examples/probes.yaml`.
 

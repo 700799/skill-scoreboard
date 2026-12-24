@@ -21,6 +21,7 @@ from skill_scoreboard.models.trajectory import (
     Trajectory,
     Usage,
 )
+from skill_scoreboard.safe_fs import scrub_surrogates
 
 Source = Literal["live", "replay", "mined"]
 
@@ -149,8 +150,16 @@ class _StreamState:
             self.session_ids.add(session_id)
 
     def on_result(self, event: dict[str, Any]) -> None:
+        subtype = str(event.get("subtype", "unknown"))
+        error = None
+        if subtype == "success" and event.get("is_error"):
+            # How the CLI reports a failed API call, a rejected login included.
+            # Taken at its word, grading would score files no agent touched.
+            subtype = "error_api"
+            error = str(event.get("result") or "the API call failed")
         self.outcome = RunOutcome(
-            subtype=str(event.get("subtype", "unknown")),
+            subtype=subtype,
+            error=error,
             stop_reason=event.get("stop_reason"),
             total_cost_usd=event.get("total_cost_usd"),
             usage=_parse_usage(event.get("usage")),
@@ -172,8 +181,10 @@ def parse_events(
             continue
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
+        if "\\ud" in line.lower():
+            event = scrub_surrogates(event)
         if not isinstance(event, dict):
             continue
         event_type = event.get("type")
@@ -206,5 +217,5 @@ def parse_events(
 
 def parse_file(path: str | Path, *, source: Source) -> Trajectory:
     file_path = Path(path)
-    with open(file_path, encoding="utf-8") as fh:
+    with open(file_path, encoding="utf-8", errors="replace") as fh:
         return parse_events(fh, source=source, raw_path=str(file_path))

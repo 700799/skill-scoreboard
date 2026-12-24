@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from skill_scoreboard.isolation import IsolationMode
 from skill_scoreboard.llm import JsonCaller
 from skill_scoreboard.models.results import EvalResult
 from skill_scoreboard.models.task import TaskSpec
@@ -20,6 +21,7 @@ class EvalContext:
     workspace: Path
     skill_name: str | None = None
     llm: JsonCaller | None = None
+    isolation: IsolationMode = "auto"
 
 
 EvaluatorFn = Callable[[Any, EvalContext], EvalResult]

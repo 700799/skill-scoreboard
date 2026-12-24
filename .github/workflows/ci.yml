@@ -28,7 +28,23 @@ jobs:
       - name: Type check
         run: uv run mypy src
 
+      # The runner's AppArmor profile blocks the user namespaces bubblewrap needs.
+      # REQUIRE_BWRAP turns a sandbox that does not work into a failure: skipped
+      # containment tests would look exactly like passing ones.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      # Containment is also tested against the real CLI, talking to a scripted
+      # local API: no key and no model calls. Pinned so a release cannot break CI.
+      - name: Install the claude CLI
+        run: npm install -g @anthropic-ai/claude-code@2.1.357
+
       # Fully offline: replay fixtures stand in for the CLI, and live-marked
       # tests are deselected by default. No API key or network required.
       - name: Test
+        env:
+          REQUIRE_BWRAP: "1"
+          REQUIRE_CLAUDE: "1"
         run: uv run pytest -q

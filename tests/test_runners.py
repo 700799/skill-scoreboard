@@ -68,7 +68,7 @@ def test_replay_runner_missing_fixture() -> None:
         ReplayRunner([Path("/nope/missing.ndjson")])
 
 
-def test_build_argv_treatment_and_control() -> None:
+def test_build_argv_treatment_and_control(tmp_path: Path) -> None:
     runner = ClaudeCliRunner()
     limits = RunLimits(
         max_turns=6,
@@ -77,28 +77,21 @@ def test_build_argv_treatment_and_control() -> None:
         allowed_tools=["Read", "Edit"],
         disallowed_tools=["Bash(rm *)"],
     )
-    argv = runner._build_argv("do it", limits, no_skills=False)
-    assert argv[:3] == ["claude", "-p", "do it"]
-    assert argv[3:5] == ["--output-format", "stream-json"]
+    argv = runner._build_argv(limits, tmp_path, no_skills=False)
+    assert argv[:4] == ["claude", "-p", "--output-format", "stream-json"]
     assert "--verbose" in argv
-    assert argv[argv.index("--max-turns") : argv.index("--max-turns") + 2] == ["--max-turns", "6"]
-    assert "0.15" in argv
-    assert argv[argv.index("--model") : argv.index("--model") + 2] == ["--model", "claude-sonnet-5"]
+    assert argv[argv.index("--max-turns") + 1] == "6"
+    assert argv[argv.index("--max-budget-usd") + 1] == "0.15"
+    assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+    assert "--model=claude-sonnet-5" in argv
+    assert "--allowedTools=Read,Edit" in argv
+    assert "--disallowedTools=Bash(rm *)" in argv
     assert "--disable-slash-commands" not in argv
-    assert (
-        argv[argv.index("--permission-mode") : argv.index("--permission-mode") + 2]
-    ) == ["--permission-mode", "acceptEdits"]
-    assert (
-        argv[argv.index("--allowedTools") : argv.index("--allowedTools") + 2]
-    ) == ["--allowedTools", "Read,Edit"]
-    assert (
-        argv[argv.index("--disallowedTools") : argv.index("--disallowedTools") + 2]
-    ) == ["--disallowedTools", "Bash(rm *)"]
     # Control disables skills outright; --bare would NOT (it leaves skills resolvable).
-    control = runner._build_argv("do it", LIMITS, no_skills=True)
+    control = runner._build_argv(LIMITS, tmp_path, no_skills=True)
     assert "--disable-slash-commands" in control
     assert "--bare" not in control
-    assert "--model" not in control
+    assert not any(arg.startswith("--model") for arg in control)
 
 
 def test_missing_cli_binary_raises(tmp_path: Path) -> None:

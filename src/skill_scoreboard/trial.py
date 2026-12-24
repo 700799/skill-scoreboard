@@ -6,13 +6,14 @@ from pathlib import Path
 from typing import Literal
 
 from skill_scoreboard.evaluators import EvalContext, run_evaluations
+from skill_scoreboard.isolation import IsolationMode
 from skill_scoreboard.llm import JsonCaller
 from skill_scoreboard.metrics import loops, tokens
 from skill_scoreboard.models.results import TrialMetrics, TrialResult
 from skill_scoreboard.models.task import LoadedTask, TrajectoryEfficiencyEval
 from skill_scoreboard.models.trajectory import Trajectory
 from skill_scoreboard.runner.base import AgentRunner
-from skill_scoreboard.runner.workspace import materialize, sandbox
+from skill_scoreboard.runner.workspace import sandbox
 
 Arm = Literal["control", "treatment"]
 
@@ -58,6 +59,7 @@ def run_trial(
     llm: JsonCaller | None = None,
     out_dir: Path | None = None,
     keep_workspace: bool = False,
+    isolation: IsolationMode = "auto",
 ) -> TrialResult:
     trial_dir = out_dir / arm / f"trial_{trial_index}" if out_dir else None
     raw_out = trial_dir / "raw.ndjson" if trial_dir else None
@@ -80,6 +82,7 @@ def run_trial(
                 workspace=workspace,
                 skill_name=loaded.skill_name,
                 llm=llm,
+                isolation=isolation,
             ),
         )
         passed = trajectory.outcome.is_success and all(
@@ -93,6 +96,7 @@ def run_trial(
             arm=arm,
             trial_index=trial_index,
             outcome_subtype=trajectory.outcome.subtype,
+            error=trajectory.outcome.error,
             skill_activated=skill_activated,
             metrics=metrics,
             eval_results=eval_results,
@@ -100,13 +104,10 @@ def run_trial(
             ndjson_path=str(raw_out) if raw_out else None,
         )
 
-    if keep_workspace and trial_dir is not None:
-        workspace = trial_dir / "workspace"
-        materialize(loaded.spec.workspace, workspace)
-        if skill_path is not None:
-            from skill_scoreboard.runner.workspace import inject_skill
-
-            inject_skill(workspace, skill_path)
-        return execute(workspace)
-    with sandbox(loaded.spec.workspace, skill_path=skill_path) as workspace:
+    with sandbox(
+        loaded.spec.workspace,
+        skill_path=skill_path,
+        trusted=isolation == "off",
+        keep_at=trial_dir / "workspace" if keep_workspace and trial_dir else None,
+    ) as workspace:
         return execute(workspace)

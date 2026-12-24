@@ -50,6 +50,7 @@ class TrialResult(BaseModel):
     arm: Literal["control", "treatment"]
     trial_index: int
     outcome_subtype: str
+    error: str | None = None
     skill_activated: bool = False
     metrics: TrialMetrics
     eval_results: list[EvalResult] = Field(default_factory=list)

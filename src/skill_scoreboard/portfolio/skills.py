@@ -9,10 +9,13 @@ from typing import Any
 
 import yaml
 
+from skill_scoreboard.host_access import FRONTMATTER, YAML_ERRORS
 from skill_scoreboard.metrics.tokens import estimate_tokens
 from skill_scoreboard.models.portfolio import SkillMeta
+from skill_scoreboard.safe_fs import is_inside, one_line, read_regular
 
-_FRONTMATTER = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+#: Larger than any real skill; a guard against reading an arbitrary file whole.
+_MAX_SKILL_BYTES = 1_000_000
 #: Relative path-like tokens in the body (references/foo.md, scripts/run.py, ...).
 _PATH_TOKEN = re.compile(r"(?<![\w./-])([\w-]+(?:/[\w.-]+)+\.[A-Za-z0-9]{1,5})")
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
@@ -21,16 +24,19 @@ _NON_SKILL_STEMS = {"README", "CHANGELOG", "LICENSE", "CONTRIBUTING", "CODE_OF_C
 
 
 def parse_skill(path: Path, *, name: str | None = None) -> SkillMeta:
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    data = read_regular(path, limit=_MAX_SKILL_BYTES + 1)
+    if len(data) > _MAX_SKILL_BYTES:
+        raise OSError(f"larger than {_MAX_SKILL_BYTES:,} bytes: {path}")
+    raw = data.decode("utf-8-sig", errors="replace")
     frontmatter: dict[str, Any] = {}
     body = raw
-    match = _FRONTMATTER.match(raw)
+    match = FRONTMATTER.match(raw)
     if match:
         try:
             loaded = yaml.safe_load(match.group(1))
             if isinstance(loaded, dict):
                 frontmatter = loaded
-        except yaml.YAMLError:
+        except YAML_ERRORS:
             frontmatter = {}
         body = raw[match.end() :]
 
@@ -39,7 +45,8 @@ def parse_skill(path: Path, *, name: str | None = None) -> SkillMeta:
     declared = frontmatter.get("name")
     description = frontmatter.get("description")
     return SkillMeta(
-        name=str(declared) if isinstance(declared, str) and declared else name,
+        # The name reaches terminals, reports and prompts, so keep it one clean line.
+        name=one_line(declared if isinstance(declared, str) else "") or one_line(name),
         path=str(path),
         description=str(description) if isinstance(description, str) else "",
         body=body,
@@ -54,7 +61,18 @@ def _depth_key(item: tuple[Path, SkillMeta]) -> tuple[int, Path]:
 
 
 def discover_skills(root: str | Path) -> list[SkillMeta]:
-    """Find every skill under ``root``.
+    """Find every skill under ``root``; see :func:`scan_library`."""
+    return scan_library(root)[0]
+
+
+def _outside_link(root: Path, path: Path) -> str | None:
+    if path.is_symlink() and not is_inside(root, path):
+        return f"{path} -> {os.readlink(path)} (links outside the library; audit it directly)"
+    return None
+
+
+def scan_library(root: str | Path) -> tuple[list[SkillMeta], list[str]]:
+    """Every skill under ``root``, and what was skipped with the reason.
 
     Two layouts count: a bundle directory (``<name>/SKILL.md``) and a flat file
     (``<name>.md``). Plugin trees nest skills arbitrarily deep, so the search is
@@ -75,15 +93,30 @@ def discover_skills(root: str | Path) -> list[SkillMeta]:
     When two skills declare the same name, the bundle wins over the flat file
     and the shallowest wins over the deeper one, so the result does not depend
     on traversal order.
+
+    A link that leaves the library is reported, not followed: ``audit --critic``
+    uploads what it reads, and a ``SKILL.md`` pointing at a private key would be
+    uploaded too. An unreadable entry is reported rather than ending the audit.
     """
     root_path = Path(root)
     if root_path.is_file():
-        return [parse_skill(root_path)]
+        return [parse_skill(root_path)], []
     if not root_path.is_dir():
         raise FileNotFoundError(f"skills directory not found: {root_path}")
 
     bundles: list[tuple[Path, SkillMeta]] = []
     flats: list[tuple[Path, SkillMeta]] = []
+    skipped: list[str] = []
+
+    def load(path: Path) -> SkillMeta | None:
+        if link := _outside_link(root_path, path):
+            skipped.append(link)
+            return None
+        try:
+            return parse_skill(path)
+        except OSError as exc:
+            skipped.append(f"{path} ({exc.strerror or 'not a readable skill file'})")
+            return None
 
     for dirpath, dirnames, filenames in os.walk(root_path):
         current = Path(dirpath)
@@ -91,10 +124,15 @@ def discover_skills(root: str | Path) -> list[SkillMeta]:
         # names are matched below the root, so a root that merely *lives* under
         # one of them (a checkout inside .venv, say) still discovers its skills.
         dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for name in dirnames:  # os.walk lists linked directories but never enters them
+            linked = current / name
+            if (linked / "SKILL.md").exists() and (link := _outside_link(root_path, linked)):
+                skipped.append(link)
 
         if "SKILL.md" in filenames:
             path = current / "SKILL.md"
-            bundles.append((path, parse_skill(path)))
+            if (bundle := load(path)) is not None:
+                bundles.append((path, bundle))
             if current != root_path:
                 dirnames[:] = []
                 continue
@@ -105,15 +143,14 @@ def discover_skills(root: str | Path) -> list[SkillMeta]:
             path = current / name
             if path.stem.upper() in _NON_SKILL_STEMS:
                 continue
-            meta = parse_skill(path)
-            if not meta.frontmatter:
-                continue
-            flats.append((path, meta))
+            flat = load(path)
+            if flat is not None and flat.frontmatter:
+                flats.append((path, flat))
 
     found: dict[str, SkillMeta] = {}
     for _path, meta in sorted(bundles, key=_depth_key) + sorted(flats, key=_depth_key):
         found.setdefault(meta.name, meta)
-    return sorted(found.values(), key=lambda s: s.name)
+    return sorted(found.values(), key=lambda s: s.name), skipped
 
 
 def skill_dir(meta: SkillMeta) -> Path:

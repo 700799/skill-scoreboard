@@ -10,13 +10,45 @@ injected into the workspace's ``.claude/skills/`` by
 
 from __future__ import annotations
 
-import subprocess
+import re
 import time
 from pathlib import Path
 
+from skill_scoreboard.host_access import find_host_access
+from skill_scoreboard.isolation import (
+    IsolationError,
+    IsolationMode,
+    isolated_agent,
+    run_process,
+    should_isolate,
+)
 from skill_scoreboard.models.task import RunLimits
 from skill_scoreboard.models.trajectory import Trajectory
+from skill_scoreboard.runner import guard
 from skill_scoreboard.runner.ndjson import parse_events
+from skill_scoreboard.safe_fs import write_new
+
+
+def refuse_host_access(workspace: Path, limits: RunLimits) -> None:
+    """Raise if anything in ``workspace`` would get a shell on this machine."""
+    if reasons := find_host_access(workspace, limits):
+        raise IsolationError(
+            "refusing to run: this would execute commands on your machine, as you.\n"
+            + "".join(f"  - {reason}\n" for reason in reasons)
+            + "Pass --isolation strict to run it contained, or --isolation off if you trust it."
+        )
+
+
+def _skill_grants(workspace: Path) -> list[str]:
+    """Permission to load each skill installed in ``workspace``.
+
+    The CLI asks before running a skill that has ``allowed-tools``, and headless
+    there is nobody to answer, so without this the skill under test never loads.
+    Names that could end the rule and start another are left ungranted.
+    """
+    installed = sorted((workspace / ".claude" / "skills").glob("*/SKILL.md"))
+    names = [path.parent.name for path in installed]
+    return [f"Skill({name})" for name in names if re.fullmatch(r"[\w.-]+( [\w.-]+)*", name)]
 
 
 class ClaudeCliRunner:
@@ -26,22 +58,33 @@ class ClaudeCliRunner:
         claude_bin: str = "claude",
         permission_mode: str = "acceptEdits",
         extra_args: list[str] | None = None,
+        isolation: IsolationMode = "auto",
     ) -> None:
         """``permission_mode`` defaults to ``acceptEdits`` so headless runs can
         edit files in their disposable sandbox without prompting.
         ``bypassPermissions`` is deliberately not the default: it maps to
         ``--dangerously-skip-permissions``, which the CLI refuses to run as
         root. Pass ``""`` to omit the flag entirely.
+
+        ``isolation`` is described in :mod:`skill_scoreboard.isolation`.
         """
+        self.isolation: IsolationMode = isolation
         self.claude_bin = claude_bin
         self.permission_mode = permission_mode
         self.extra_args = list(extra_args or [])
 
-    def _build_argv(self, prompt: str, limits: RunLimits, *, no_skills: bool) -> list[str]:
+    def _build_argv(
+        self, limits: RunLimits, workspace: Path, *, no_skills: bool, guarded: bool = False
+    ) -> list[str]:
+        """The command line, without the prompt: that goes to stdin.
+
+        A prompt passed as an argument is parsed as an option when it starts
+        with a dash. ``--flag=value`` keeps task-supplied values from being read
+        as options for the same reason.
+        """
         argv = [
             self.claude_bin,
             "-p",
-            prompt,
             "--output-format",
             "stream-json",
             "--verbose",
@@ -53,14 +96,17 @@ class ClaudeCliRunner:
         if self.permission_mode:
             argv += ["--permission-mode", self.permission_mode]
         if limits.model:
-            argv += ["--model", limits.model]
+            argv += [f"--model={limits.model}"]
         if no_skills:
             # Control arm: the only flag that genuinely stops skills loading.
             argv += ["--disable-slash-commands"]
-        if limits.allowed_tools:
-            argv += ["--allowedTools", ",".join(limits.allowed_tools)]
+        granted = [*limits.allowed_tools, *([] if no_skills else _skill_grants(workspace))]
+        if granted:
+            argv += [f"--allowedTools={','.join(granted)}"]
         if limits.disallowed_tools:
-            argv += ["--disallowedTools", ",".join(limits.disallowed_tools)]
+            argv += [f"--disallowedTools={','.join(limits.disallowed_tools)}"]
+        if guarded:
+            argv += [f"--settings={guard.settings(workspace)}"]
         argv += self.extra_args
         return argv
 
@@ -73,45 +119,45 @@ class ClaudeCliRunner:
         no_skills: bool = False,
         raw_out: Path | None = None,
     ) -> Trajectory:
-        argv = self._build_argv(prompt, limits, no_skills=no_skills)
         started = time.monotonic()
-        timed_out = False
+        timeout = limits.timeout_seconds
         try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=workspace,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+            if self.isolation == "strict" and should_isolate("strict"):
+                argv = self._build_argv(limits, workspace, no_skills=no_skills)
+                with isolated_agent(argv, workspace) as (command, env):
+                    result = run_process(
+                        command, cwd=workspace, timeout=timeout, env=env, stdin=prompt,
+                        output_limit=None,
+                    )  # fmt: skip
+            else:
+                guarded = self.isolation != "off"
+                if guarded:
+                    refuse_host_access(workspace, limits)
+                argv = self._build_argv(limits, workspace, no_skills=no_skills, guarded=guarded)
+                result = run_process(
+                    argv, cwd=workspace, timeout=timeout, stdin=prompt, output_limit=None
+                )
         except FileNotFoundError as exc:
             raise RuntimeError(
                 f"claude CLI not found ({self.claude_bin!r}); install it or use --runner replay"
             ) from exc
-        try:
-            stdout, stderr = proc.communicate(timeout=limits.timeout_seconds)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout, stderr = proc.communicate()
-            timed_out = True
         duration = time.monotonic() - started
 
         if raw_out is not None:
-            raw_out.parent.mkdir(parents=True, exist_ok=True)
-            raw_out.write_text(stdout or "", encoding="utf-8")
+            write_new(raw_out, result.stdout)
 
         trajectory = parse_events(
-            (stdout or "").splitlines(),
+            result.stdout.splitlines(),
             source="live",
             raw_path=str(raw_out) if raw_out else None,
         )
         trajectory.outcome.duration_seconds = duration
-        if timed_out:
+        if result.timed_out:
             trajectory.outcome.subtype = "error_timeout"
             trajectory.outcome.error = f"killed after {limits.timeout_seconds}s"
-        elif trajectory.outcome.subtype == "missing_result" and proc.returncode != 0:
+        elif trajectory.outcome.subtype == "missing_result" and result.returncode != 0:
             trajectory.outcome.subtype = "error_cli"
-            trajectory.outcome.error = (stderr or "").strip()[-2000:] or (
-                f"claude exited {proc.returncode} with no result event"
+            trajectory.outcome.error = result.stderr.strip()[-2000:] or (
+                f"claude exited {result.returncode} with no result event"
             )
         return trajectory

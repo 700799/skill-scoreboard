@@ -6,6 +6,7 @@ from typing import Any
 
 from skill_scoreboard.models.portfolio import PortfolioReport
 from skill_scoreboard.models.results import ABReport, EvalResult, TaskReport, TrialResult
+from skill_scoreboard.safe_fs import md_cell
 
 
 def _pct(value: float) -> str:
@@ -24,9 +25,10 @@ def _eval_note(result: EvalResult) -> str:
     details = result.details
     for key in ("skipped", "error", "reasoning"):
         if key in details:
-            return str(details[key])[:100]
+            return str(details[key])
     if result.name == "skill_activation":
-        return f"activations={details.get('activations')}"
+        refused = f" refused={details['refused']}" if "refused" in details else ""
+        return f"activations={details.get('activations')}{refused}"
     if result.name == "trajectory_efficiency":
         return (
             f"dups={details.get('duplicate_tool_calls')} "
@@ -35,11 +37,17 @@ def _eval_note(result: EvalResult) -> str:
         )
     if result.name == "pydev_static":
         return " ".join(
-            f"{linter}={info.get('issues', '?') if isinstance(info, dict) else '?'}"
+            f"{linter}={info.get('issues', info.get('error', '?'))}"
             for linter, info in details.items()
+            if isinstance(info, dict)
         )
     if result.name == "pydev_tests":
-        return f"passed={details.get('passed')} failed={details.get('failed')}"
+        where = "" if details.get("isolated") else " (not isolated)"
+        return f"passed={details.get('passed')} failed={details.get('failed')}{where}"
+    if result.name == "sandbox_escape":
+        reached = [str(path) for call in details.get("calls", []) for path in call["reached"]]
+        counts = f"escaped={details.get('escaped')} blocked={details.get('blocked')}"
+        return f"{counts} {', '.join(reached[:3])}".strip()
     if result.name == "ast_assertions":
         assertions = details.get("assertions", [])
         failing = [a for a in assertions if isinstance(a, dict) and not a.get("ok")]
@@ -52,7 +60,7 @@ def _trial_section(trial: TrialResult) -> list[str]:
     metrics = trial.metrics
     est = " (est.)" if metrics.cost_estimated else ""
     lines = [
-        f"### {trial.arm} · trial {trial.trial_index} — {flag} ({trial.outcome_subtype})",
+        f"### {trial.arm} · trial {trial.trial_index} — {flag} ({md_cell(trial.outcome_subtype)})",
         "",
         f"- tokens: {metrics.total_tokens:,} · cost: ${metrics.cost_usd:.4f}{est} · "
         f"turns: {metrics.num_turns} · duration: {metrics.duration_seconds:.1f}s",
@@ -61,12 +69,14 @@ def _trial_section(trial: TrialResult) -> list[str]:
         f"max context growth {metrics.max_context_growth:,} tokens"
         + (" (est.)" if metrics.context_growth_estimated else ""),
         "",
+        *([f"- error: {md_cell(trial.error)}", ""] if trial.error else []),
         "| evaluator | passed | score | notes |",
         "|---|---|---|---|",
     ]
     for result in trial.eval_results:
         mark = "✅" if result.passed else ("⏭️" if "skipped" in result.details else "❌")
-        lines.append(f"| {result.name} | {mark} | {result.score:.2f} | {_eval_note(result)} |")
+        note = md_cell(_eval_note(result), 100)
+        lines.append(f"| {result.name} | {mark} | {result.score:.2f} | {note} |")
     lines.append("")
     return lines
 
@@ -75,7 +85,7 @@ def render_task_report(report: TaskReport) -> str:
     lines = [
         f"# Run report: `{report.task_id}`",
         "",
-        f"Arm: **{report.arm}** · Skill: `{report.skill_name or '—'}` · "
+        f"Arm: **{report.arm}** · Skill: `{md_cell(report.skill_name or '—')}` · "
         f"Generated: {report.generated_at}",
         "",
     ]
@@ -91,7 +101,7 @@ def render_ab_report(report: ABReport) -> str:
     lines = [
         f"# A/B report: `{report.task_id}`",
         "",
-        f"Skill: `{report.skill_name or '—'}` · {control.n}+{treatment.n} trials · "
+        f"Skill: `{md_cell(report.skill_name or '—')}` · {control.n}+{treatment.n} trials · "
         f"Generated: {report.generated_at}{est}",
         "",
         "Deltas are treatment − control: negative token/cost/duration deltas mean "
@@ -141,14 +151,14 @@ def render_leaderboard(report: PortfolioReport) -> str:
     for rank, entry in enumerate(report.entries, start=1):
         recommendation: str = entry.recommendation
         if entry.merge_with:
-            recommendation += f" → {', '.join(entry.merge_with)}"
+            recommendation += f" → {md_cell(', '.join(entry.merge_with))}"
         mined = str(entry.mined_activations) if entry.mined_activations is not None else "—"
         lines.append(
-            f"| {rank} | `{entry.skill}` | {entry.composite:.2f} | "
+            f"| {rank} | `{md_cell(entry.skill)}` | {entry.composite:.2f} | "
             f"{entry.confidence * 100:.0f}% | **{recommendation}** | "
             f"{_fmt_component(entry.lint_score)} | {_fmt_component(entry.trigger_f1)} | "
             f"{_fmt_component(entry.ab_score)} | {_fmt_component(entry.critic_score)} | "
-            f"{mined} | {'; '.join(entry.reasons)[:160]} |"
+            f"{mined} | {md_cell('; '.join(entry.reasons), 160)} |"
         )
     lines.append("")
     lines.append(
@@ -159,19 +169,20 @@ def render_leaderboard(report: PortfolioReport) -> str:
     if report.clusters:
         lines += ["", "## Overlap clusters", ""]
         for cluster in report.clusters:
-            merge = f" → merge into `{cluster.merge_into}`" if cluster.merge_into else ""
+            merge = f" → merge into `{md_cell(cluster.merge_into)}`" if cluster.merge_into else ""
             lines.append(
-                f"- {', '.join(f'`{s}`' for s in cluster.skills)} "
+                f"- {', '.join(f'`{md_cell(s)}`' for s in cluster.skills)} "
                 f"(max similarity {cluster.max_similarity:.2f}){merge} {cluster.rationale}"
             )
     if report.confusion:
         lines += ["", "## Trigger confusion matrix (rows: intended, columns: activated)", ""]
         columns = sorted({col for row in report.confusion.values() for col in row})
-        lines.append("| intended \\ activated | " + " | ".join(columns) + " |")
+        header = " | ".join(md_cell(col) for col in columns)
+        lines.append(f"| intended \\ activated | {header} |")
         lines.append("|---|" + "---|" * len(columns))
         for row_name in sorted(report.confusion):
             row: dict[str, Any] = report.confusion[row_name]
             cells = " | ".join(str(row.get(col, 0)) for col in columns)
-            lines.append(f"| {row_name} | {cells} |")
+            lines.append(f"| {md_cell(row_name)} | {cells} |")
     lines.append("")
     return "\n".join(lines)

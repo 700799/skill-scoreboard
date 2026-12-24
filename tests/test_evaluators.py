@@ -51,12 +51,13 @@ def ctx_for(fixture: Path, workspace: Path, llm: FakeLLM | None = None) -> EvalC
     )
 
 
-def test_all_six_registered() -> None:
+def test_all_registered() -> None:
     assert registered_types() == [
         "ast_assertions",
         "llm_judge",
         "pydev_static",
         "pydev_tests",
+        "sandbox_escape",
         "skill_activation",
         "trajectory_efficiency",
     ]
