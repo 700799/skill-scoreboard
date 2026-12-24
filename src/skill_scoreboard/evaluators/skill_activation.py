@@ -11,10 +11,13 @@ from skill_scoreboard.models.task import SkillActivationEval
 def evaluate(spec: SkillActivationEval, ctx: EvalContext) -> EvalResult:
     activations = ctx.trajectory.skill_activations()
     activated = spec.expected in activations
+    details: dict[str, object] = {"expected": spec.expected, "activations": activations}
+    if refused := [name for name, loaded in ctx.trajectory.skill_calls() if not loaded]:
+        details["refused"] = refused
     return EvalResult(
         name="skill_activation",
         passed=activated,
         score=1.0 if activated else 0.0,
         required=spec.required,
-        details={"expected": spec.expected, "activations": activations},
+        details=details,
     )

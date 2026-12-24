@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from skill_scoreboard import config
+from skill_scoreboard.host_access import skill_host_access
 from skill_scoreboard.models.portfolio import LintFinding, LintReport, SkillMeta
 from skill_scoreboard.portfolio.skills import skill_dir
 
@@ -86,6 +87,15 @@ def lint_skill(meta: SkillMeta) -> LintReport:
                 check="token-footprint",
                 severity="warning",
                 message=f"~{meta.token_estimate} tokens of skill body is paid on every activation",
+            )
+        )
+
+    if access := skill_host_access(meta.frontmatter, meta.body):
+        findings.append(
+            LintFinding(
+                check="host-access",
+                severity="info",
+                message=f"{'; '.join(access[:3])}: review before running it on your machine",
             )
         )
 

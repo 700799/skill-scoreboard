@@ -15,6 +15,9 @@ from pathlib import Path
 from skill_scoreboard.evaluators.base import EvalContext, register
 from skill_scoreboard.models.results import EvalResult
 from skill_scoreboard.models.task import AstAssertion, AstAssertionsEval
+from skill_scoreboard.safe_fs import is_inside, read_regular
+
+_MAX_SOURCE_BYTES = 2_000_000
 
 
 def _dotted(node: ast.AST) -> str | None:
@@ -102,13 +105,17 @@ def evaluate(spec: AstAssertionsEval, ctx: EvalContext) -> EvalResult:
             path = Path(ctx.workspace) / assertion.file
             if not path.is_file():
                 inventories[assertion.file] = f"file not found: {assertion.file}"
+            elif not is_inside(ctx.workspace, path):
+                inventories[assertion.file] = f"links outside the workspace: {assertion.file}"
             else:
                 try:
-                    inventories[assertion.file] = _collect(
-                        ast.parse(path.read_text(encoding="utf-8"))
-                    )
+                    source = read_regular(path, limit=_MAX_SOURCE_BYTES)
+                    inventories[assertion.file] = _collect(ast.parse(source))
                 except SyntaxError as exc:
                     inventories[assertion.file] = f"syntax error: {exc}"
+                except (OSError, ValueError, RecursionError, MemoryError) as exc:
+                    # NUL bytes and pathological nesting are not SyntaxErrors.
+                    inventories[assertion.file] = f"cannot be parsed: {type(exc).__name__}"
         inventory = inventories[assertion.file]
         if isinstance(inventory, str):
             outcomes.append(

@@ -44,7 +44,7 @@ def test_stream_shape_still_parses(tmp_path: Path) -> None:
 
 def test_control_arm_flag_is_accepted() -> None:
     """--disable-slash-commands (not --bare) is what turns skills off."""
-    argv = ClaudeCliRunner()._build_argv("hi", RunLimits(), no_skills=True)
+    argv = ClaudeCliRunner()._build_argv(RunLimits(), Path("."), no_skills=True)
     assert "--disable-slash-commands" in argv
     assert "--bare" not in argv
 

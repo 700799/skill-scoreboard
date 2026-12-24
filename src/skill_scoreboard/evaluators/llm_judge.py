@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from skill_scoreboard.evaluators.base import EvalContext, register
 from skill_scoreboard.models.results import EvalResult
 from skill_scoreboard.models.task import LlmJudgeEval
+from skill_scoreboard.safe_fs import is_inside, read_regular
 
 _MAX_CODE_CHARS = 20_000
 
@@ -29,10 +30,11 @@ def _workspace_code(workspace: Path) -> str:
     chunks: list[str] = []
     budget = _MAX_CODE_CHARS
     for path in sorted(workspace.rglob("*.py")):
-        if ".claude" in path.parts or budget <= 0:
+        # This text is uploaded, so a link must not pull in a file from the host.
+        if ".claude" in path.parts or budget <= 0 or not is_inside(workspace, path):
             continue
         try:
-            content = path.read_text(encoding="utf-8")[:budget]
+            content = read_regular(path, limit=budget).decode("utf-8", errors="replace")
         except OSError:
             continue
         budget -= len(content)

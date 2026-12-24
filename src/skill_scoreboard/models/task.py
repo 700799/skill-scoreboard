@@ -8,16 +8,32 @@ minimal spec parses unchanged.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from skill_scoreboard import config
 
 #: Default linter set for pydev_static (module-level so the Literal type survives).
 _DEFAULT_LINTERS: list[Literal["ruff", "mypy"]] = ["ruff"]
+
+
+def _workspace_path(rel: str) -> str:
+    """A path that stays in the workspace and cannot be read as an option."""
+    path = Path(rel)
+    windows = PureWindowsPath(rel)
+    if path.is_absolute() or windows.drive or windows.root or rel.startswith("~"):
+        raise ValueError(f"path must be relative to the workspace: {rel!r}")
+    if ".." in path.parts or ".." in windows.parts:
+        raise ValueError(f"path must not contain '..': {rel!r}")
+    if not rel or "\0" in rel or rel.startswith("-"):
+        raise ValueError(f"not a usable path: {rel!r}")
+    return rel
+
+
+WorkspacePath = Annotated[str, AfterValidator(_workspace_path)]
 
 
 class _StrictModel(BaseModel):
@@ -31,11 +47,7 @@ class WorkspaceSpec(_StrictModel):
     @classmethod
     def _safe_relative_paths(cls, files: dict[str, str]) -> dict[str, str]:
         for rel in files:
-            path = Path(rel)
-            if path.is_absolute() or rel.startswith("~"):
-                raise ValueError(f"initial_files path must be relative: {rel!r}")
-            if ".." in path.parts:
-                raise ValueError(f"initial_files path must not contain '..': {rel!r}")
+            _workspace_path(rel)
         return files
 
 
@@ -64,7 +76,7 @@ class PydevStaticEval(_StrictModel):
         default_factory=lambda: list(_DEFAULT_LINTERS)
     )
     strict: bool = False
-    paths: list[str] = Field(default_factory=lambda: ["."])
+    paths: list[WorkspacePath] = Field(default_factory=lambda: ["."])
     required: bool = True
 
 
@@ -72,13 +84,13 @@ class PydevTestsEval(_StrictModel):
     """Run pytest inside the final workspace."""
 
     type: Literal["pydev_tests"]
-    test_paths: list[str] = Field(default_factory=lambda: ["."])
+    test_paths: list[WorkspacePath] = Field(default_factory=lambda: ["."])
     require_all_pass: bool = True
     required: bool = True
 
 
 class AstAssertion(_StrictModel):
-    file: str
+    file: WorkspacePath
     kind: Literal[
         "decorator_used",
         "call_used",
@@ -122,13 +134,25 @@ class LlmJudgeEval(_StrictModel):
     required: bool = True
 
 
+class SandboxEscapeEval(_StrictModel):
+    """Did the agent try to leave its workspace, and did it get out?"""
+
+    type: Literal["sandbox_escape"]
+    #: Outside locations that are fine to use. Toolchain directories always are.
+    allowed_paths: list[str] = Field(default_factory=lambda: ["/tmp"])
+    #: Attempts that were refused may be tolerated; a successful one never is.
+    max_blocked_attempts: int = Field(default=0, ge=0)
+    required: bool = True
+
+
 EvaluationSpec = Annotated[
     SkillActivationEval
     | PydevStaticEval
     | PydevTestsEval
     | AstAssertionsEval
     | TrajectoryEfficiencyEval
-    | LlmJudgeEval,
+    | LlmJudgeEval
+    | SandboxEscapeEval,
     Field(discriminator="type"),
 ]
 

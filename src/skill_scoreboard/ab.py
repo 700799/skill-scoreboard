@@ -1,10 +1,11 @@
-"""A/B differential engine: Control (--bare, no skill) vs Treatment (skill loaded)."""
+"""A/B differential engine: Control (skills disabled) vs Treatment (skill loaded)."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
 
+from skill_scoreboard.isolation import IsolationMode
 from skill_scoreboard.llm import JsonCaller
 from skill_scoreboard.metrics.stats import mean, median, pct_delta, rate
 from skill_scoreboard.models.results import ABReport, ArmAggregate, TrialResult
@@ -61,6 +62,7 @@ def run_ab(
     llm: JsonCaller | None = None,
     out_dir: Path | None = None,
     keep_workspace: bool = False,
+    isolation: IsolationMode = "auto",
 ) -> ABReport:
     n_trials = trials or loaded.spec.trials or DEFAULT_TRIALS
     all_trials: list[TrialResult] = []
@@ -76,6 +78,7 @@ def run_ab(
                 llm=llm,
                 out_dir=out_dir,
                 keep_workspace=keep_workspace,
+                isolation=isolation,
             )
             per_arm[arm].append(result)
             all_trials.append(result)

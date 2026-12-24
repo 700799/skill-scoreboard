@@ -87,16 +87,20 @@ class Trajectory(_TolerantModel):
     def result_for(self, call: ToolCall) -> ToolResultRec | None:
         return self.tool_results.get(call.id)
 
-    def skill_activations(self) -> list[str]:
-        """Names of skills invoked via the Skill tool, in order."""
-        names: list[str] = []
+    def skill_calls(self) -> list[tuple[str, bool]]:
+        """(skill name, whether it loaded) for each use of the Skill tool, in order."""
+        calls: list[tuple[str, bool]] = []
         for call in self.iter_tool_calls():
-            if call.name == "Skill":
-                skill = call.input.get("skill")
-                if isinstance(skill, str) and skill:
-                    # "plugin:skill" and "path:skill" forms normalize to last segment
-                    names.append(skill.split(":")[-1])
-        return names
+            skill = call.input.get("skill")
+            if call.name == "Skill" and isinstance(skill, str) and skill:
+                result = self.result_for(call)
+                # "plugin:skill" and "path:skill" forms normalize to last segment
+                calls.append((skill.split(":")[-1], result is None or not result.is_error))
+        return calls
+
+    def skill_activations(self) -> list[str]:
+        """Skills that loaded. The CLI can refuse one, and then nothing was tested."""
+        return [name for name, loaded in self.skill_calls() if loaded]
 
     def final_text(self) -> str:
         for turn in reversed(self.turns):
